@@ -1,11 +1,13 @@
 use anchor_lang::prelude::*;
 use anchor_lang::system_program;
 
-declare_id!("5jBDBgxBePhb9zLhZfFGHYBjaEr8VudWoRfiZ1DurKjk");
+declare_id!("8j2QUrCtkB6kDT9mn4WvuSoQwcmdSonCspWtADzg9WJ2");
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 
-pub const ENTRY_FEE_LAMPORTS: u64 = 10_000_000_000; // 10 XNT (9 decimals)
+pub const ENTRY_FEE_LAMPORTS: u64 = 2_230_000;
+pub const INITIAL_SILVER: u64 = 10_000; // Starting silver for new players // ~0.00223 XNT — covers prize pool rent (40% = 892k ≥ 890,880 minimum)
+pub const MINIMUM_RENT_EXEMPT: u64 = 890_880; // Min lamports for 0-byte System-owned account
 pub const HOUSE_PCT: u64 = 60;
 pub const PRIZE_PCT: u64 = 40;
 pub const TREASURY: &str = "TiPy76viRMRTcKsZMfNp9enh2cCfaUXg3LPdjtpmBDu";
@@ -35,12 +37,49 @@ pub const STEALTH_MOVE_MULTIPLIER: u64 = 15; // 1.5x move fees during dark (x10 
 // Base population / silver values per planet level
 pub const BASE_POPULATION_CAP: u64 = 1_000;
 pub const BASE_DEFENSE: u64 = 100;
-pub const BASE_SILVER: u64 = 0;
+pub const BASE_SILVER: u64 = 5_000; // Starting silver on home planet — covers initial upgrades + prospecting
 // Planet speed (distance units per second) — used for travel time calc
 pub const BASE_SPEED: u64 = 100;
 
+// ─── Prospecting Constants ───────────────────────────────────────────────────
+pub const MAX_PROSPECTS: u8 = 5;
+pub const PROSPECT_SILVER_COST: u64 = 500;
+pub const PROSPECT_SILVER_CAPACITY_INCREASE: u64 = 1000;
+pub const PROSPECT_SILVER_PER_SEC: u64 = 1;
+
+// ─── Boost Constants ─────────────────────────────────────────────────────────
+pub const MAX_ACTIVE_BOOSTS: u8 = 4;
+pub const BOOST_COST_SPEED: u64 = 200;
+pub const BOOST_COST_RANGE: u64 = 200;
+pub const BOOST_COST_DEFENSE: u64 = 300;
+pub const BOOST_COST_TRADE: u64 = 250;
+pub const BOOST_DURATION_SECONDS: i64 = 3600; // 1 hour
+
+// ─── Artifact Constants ──────────────────────────────────────────────────────
+pub const ARTIFACT_DISCOVER_COST: u64 = 1000;
+pub const DISCOVERY_BASE_CHANCE: u64 = 5; // 5% base chance per attempt
+
+// ─── Upgrade Branch Constants ────────────────────────────────────────────────
+pub const UPGRADE_BRANCHES: u8 = 4;  // Defense(0), Range(1), Speed(2), Trade(3)
+pub const UPGRADE_LEVELS: u8 = 4;    // Level 0-3 (max 3)
+
+// ─── Wormhole Constants ──────────────────────────────────────────────────────
+pub const WORMHOLE_SILVER_COST: u64 = 500;
+
 // ─── Error Codes ─────────────────────────────────────────────────────────────
 
+
+
+#[derive(Accounts)]
+pub struct DrainPrizePool<'info> {
+    #[account(mut)]
+    pub admin: Signer<'info>,
+    /// CHECK: prize pool PDA
+    #[account(mut)]
+    pub prize_pool: AccountInfo<'info>,
+    pub round: Box<Account<'info, RoundState>>,
+    pub system_program: Program<'info, System>,
+}
 #[error_code]
 pub enum DFError {
     #[msg("Round is not active")]
@@ -94,6 +133,87 @@ pub enum DFError {
     /// Security: move submitted in the same slot as previous — replay/double-spend blocked
     #[msg("Move submitted in same slot as previous move — replay detected")]
     MoveReplayDetected,
+    // ─── Prospecting errors ─────────────────────────────────────────────────
+    #[msg("Maximum number of prospects reached for this planet")]
+    MaxProspectsReached,
+    // ─── Boost errors ──────────────────────────────────────────────────────
+    #[msg("Invalid boost type")]
+    InvalidBoostType,
+    #[msg("Maximum active boosts reached")]
+    MaxBoostsActive,
+    // ─── Artifact errors ───────────────────────────────────────────────────
+    #[msg("Artifact already discovered on this planet")]
+    ArtifactAlreadyDiscovered,
+    #[msg("No artifact found on this planet")]
+    NoArtifactFound,
+    #[msg("Artifact already equipped")]
+    ArtifactAlreadyEquipped,
+    #[msg("Artifact not equipped")]
+    ArtifactNotEquipped,
+    // ─── Planet Type / Wormhole / Range errors ─────────────────────────────
+    #[msg("Fleet destination is out of range")]
+    OutOfRange,
+    #[msg("Invalid upgrade branch (must be 0-3)")]
+    InvalidBranch,
+    #[msg("Upgrade already at max level for this branch")]
+    MaxUpgradeLevel,
+    #[msg("Hat string too long (max 32 bytes)")]
+    HatTooLong,
+    #[msg("Planet type must be SpacetimeRip to create a wormhole")]
+    NotSpacetimeRip,
+    #[msg("Both planets must be owned by the same player")]
+    WormholeOwnerMismatch,
+    #[msg("A wormhole already exists between these two planets")]
+    WormholeAlreadyExists,
+    #[msg("Cannot create wormhole between the same planet")]
+    WormholeSamePlanet,
+}
+
+// ─── Planet Types ─────────────────────────────────────────────────────────────
+
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, PartialEq, Eq, Debug)]
+pub enum PlanetType {
+    Standard = 0,
+    Foundry = 1,       // Can discover artifacts
+    Mine = 2,          // Silver boost + faster growth
+    TradingPost = 3,   // Trade routes, income bonus
+    Quasar = 4,        // High energy, fast fleet
+    AsteroidField = 5, // Defense bonus, harder to capture
+    SpacetimeRip = 6,  // Rare: wormhole capable
+}
+
+/// Weighted random selection for planet type assignment.
+/// Weights: 60% Standard, 10% each Foundry/Mine/TradingPost, 5% each Quasar/AsteroidField, 1% SpacetimeRip
+pub fn roll_planet_type(seed: u64) -> PlanetType {
+    let roll = seed % 100;
+    if roll < 60 {
+        PlanetType::Standard
+    } else if roll < 70 {
+        PlanetType::Foundry
+    } else if roll < 80 {
+        PlanetType::Mine
+    } else if roll < 90 {
+        PlanetType::TradingPost
+    } else if roll < 95 {
+        PlanetType::Quasar
+    } else if roll < 99 {
+        PlanetType::AsteroidField
+    } else {
+        PlanetType::SpacetimeRip
+    }
+}
+
+/// Default range per planet type (distance units for fleet travel)
+pub fn default_range_for_type(pt: &PlanetType) -> u64 {
+    match pt {
+        PlanetType::Standard => 50_000,
+        PlanetType::Foundry => 40_000,
+        PlanetType::Mine => 30_000,
+        PlanetType::TradingPost => 60_000,
+        PlanetType::Quasar => 80_000,
+        PlanetType::AsteroidField => 25_000,
+        PlanetType::SpacetimeRip => 100_000,
+    }
 }
 
 // ─── Helper Functions ─────────────────────────────────────────────────────────
@@ -163,6 +283,159 @@ pub fn isqrt(n: u64) -> u64 {
     x
 }
 
+// ─── Boost / Artifact Enums & Structs ────────────────────────────────────────
+
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, Debug, PartialEq)]
+pub enum BoostType {
+    Speed = 0,
+    Range = 1,
+    Defense = 2,
+    Trade = 3,
+}
+
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy)]
+pub struct Boost {
+    pub boost_type: BoostType,
+    pub applied_at: i64,
+    pub duration: i64,
+}
+
+impl Boost {
+    pub const LEN: usize = 1 + 8 + 8; // 17 bytes
+}
+
+impl Default for Boost {
+    fn default() -> Self {
+        Self {
+            boost_type: BoostType::Speed,
+            applied_at: 0,
+            duration: 0,
+        }
+    }
+}
+
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, Debug, PartialEq)]
+pub enum Rarity {
+    Common = 0,
+    Uncommon = 1,
+    Rare = 2,
+    Epic = 3,
+    Legendary = 4,
+}
+
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy, Debug, PartialEq)]
+pub enum ArtifactType {
+    PhotoidCannon = 0,
+    BloomFilter = 1,
+    BlackDomain = 2,
+    PinkSuit = 3,
+    CelestialWard = 4,
+    Seeker = 5,
+    Leech = 6,
+    VoidCrystal = 7,
+    StellarAmplifier = 8,
+    TimeDilator = 9,
+    SingularityCore = 10,
+    DarkMatterShield = 11,
+    WormholeKey = 12,
+    SolarMirror = 13,
+    EntropyCatalyst = 14,
+}
+
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy)]
+pub struct Artifact {
+    pub artifact_type: ArtifactType,
+    pub rarity: Rarity,
+    pub planet_id: u64,
+    pub equipped: bool,
+    pub discovered_at: i64,
+}
+
+impl Artifact {
+    pub const LEN: usize = 1 + 1 + 8 + 1 + 8; // 19 bytes for the value
+    // Option<Artifact> adds 1 byte discriminator = 20 bytes total
+    pub const OPTION_LEN: usize = 1 + Self::LEN;
+}
+
+// ─── Boost / Artifact Helpers ─────────────────────────────────────────────────
+
+/// Check if a boost is still active at the given timestamp
+pub fn is_boost_active(boost: &Boost, now: i64) -> bool {
+    boost.applied_at > 0 && (now.saturating_sub(boost.applied_at)) < boost.duration
+}
+
+/// Calculate current silver including passive growth since last_prospect_time
+pub fn calculate_current_silver(planet: &PlanetState, now: i64) -> u64 {
+    if planet.silver_per_sec == 0 || planet.last_prospect_time == 0 {
+        return planet.silver;
+    }
+    let elapsed = (now.saturating_sub(planet.last_prospect_time)).max(0) as u64;
+    let growth = elapsed.saturating_mul(planet.silver_per_sec);
+    planet.silver.saturating_add(growth).min(planet.silver_capacity)
+}
+
+/// Calculate current population including passive regrowth
+pub fn calculate_current_population(planet: &PlanetState, now: i64) -> u64 {
+    // Population regrows toward cap: 1 pop per 10 seconds
+    if planet.last_updated == 0 {
+        return planet.population;
+    }
+    let elapsed = (now.saturating_sub(planet.last_updated)).max(0) as u64;
+    let regen = elapsed / 10;
+    planet.population.saturating_add(regen).min(planet.population_cap)
+}
+
+/// Get defense multiplier from active boosts (100-based: 100 = 1.0x)
+pub fn get_boost_defense_multiplier(boosts: &[Boost; 4], num_active: u8, now: i64) -> u64 {
+    let mut multiplier: u64 = 100;
+    for i in 0..(num_active.min(4) as usize) {
+        if !is_boost_active(&boosts[i], now) {
+            continue;
+        }
+        if boosts[i].boost_type == BoostType::Defense {
+            multiplier = multiplier.saturating_add(25); // +25% per defense boost
+        }
+    }
+    multiplier
+}
+
+/// Pick a random artifact type from a seed
+pub fn roll_artifact_type(seed: u64) -> ArtifactType {
+    match (seed >> 8) % 15 {
+        0 => ArtifactType::PhotoidCannon,
+        1 => ArtifactType::BloomFilter,
+        2 => ArtifactType::BlackDomain,
+        3 => ArtifactType::PinkSuit,
+        4 => ArtifactType::CelestialWard,
+        5 => ArtifactType::Seeker,
+        6 => ArtifactType::Leech,
+        7 => ArtifactType::VoidCrystal,
+        8 => ArtifactType::StellarAmplifier,
+        9 => ArtifactType::TimeDilator,
+        10 => ArtifactType::SingularityCore,
+        11 => ArtifactType::DarkMatterShield,
+        12 => ArtifactType::WormholeKey,
+        13 => ArtifactType::SolarMirror,
+        _ => ArtifactType::EntropyCatalyst,
+    }
+}
+
+/// Pick a random rarity from a seed
+pub fn roll_rarity(seed: u64) -> Rarity {
+    let roll = (seed >> 16) % 100;
+    if roll < 50 {
+        Rarity::Common
+    } else if roll < 75 {
+        Rarity::Uncommon
+    } else if roll < 90 {
+        Rarity::Rare
+    } else if roll < 98 {
+        Rarity::Epic
+    } else {
+        Rarity::Legendary
+    }
+}
+
 // ─── Account Structures ───────────────────────────────────────────────────────
 
 #[account]
@@ -217,17 +490,36 @@ pub struct PlanetState {
     pub population: u64,
     pub population_cap: u64,
     pub silver: u64,
+    pub silver_capacity: u64,
+    pub silver_per_sec: u64,
     pub defense: u64,
     pub last_updated: i64,
+    pub last_prospect_time: i64,
     pub is_home: bool,
     pub round_id: u64,
     pub coord_x: u64,
     pub coord_y: u64,
+    pub prospect_count: u8,
+    pub active_boosts: [Boost; 4],
+    pub num_active_boosts: u8,
+    pub artifact: Option<Artifact>,
+    pub planet_type: PlanetType,
+    pub upgrade_levels: [u8; 4],
+    pub range: u64,
+    pub hat: String,
     pub bump: u8,
 }
 
 impl PlanetState {
-    pub const LEN: usize = 8 + 8 + 32 + 1 + 8 + 8 + 8 + 8 + 8 + 1 + 8 + 8 + 8 + 1;
+    // 8 disc + 8 planet_id + 32 owner + 1 level + 8 population + 8 population_cap
+    // + 8 silver + 8 silver_capacity + 8 silver_per_sec + 8 defense
+    // + 8 last_updated + 8 last_prospect_time + 1 is_home + 8 round_id
+    // + 8 coord_x + 8 coord_y + 1 prospect_count + 68 active_boosts[4]
+    // + 1 num_active_boosts + 20 artifact(Option<Artifact>)
+    // + 1 planet_type + 4 upgrade_levels[4] + 8 range + 36 hat(4+32) + 1 bump
+    pub const LEN: usize = 8 + 8 + 32 + 1 + 8 + 8 + 8 + 8 + 8 + 8
+        + 8 + 8 + 1 + 8 + 8 + 8 + 1 + 68 + 1 + 20
+        + 1 + 4 + 8 + 36 + 1;
 }
 
 #[account]
@@ -305,6 +597,25 @@ pub struct MoveRecord {
 impl MoveRecord {
     // 8 disc + 8 + 32 + 4 + 32 + 8 + 8 + 8 + 1 + 32 + 8 + 1 = 150 bytes
     pub const LEN: usize = 8 + 8 + 32 + 4 + 32 + 8 + 8 + 8 + 1 + 32 + 8 + 1;
+}
+
+/// ─── Wormhole Pair PDA ──────────────────────────────────────────────────────
+///
+/// Links two planets owned by the same player for instant travel.
+/// Created only from a SpacetimeRip planet.
+/// Seeds: [b"wormhole", round_id.le_bytes, planet_a_sorted, planet_b_sorted]
+#[account]
+pub struct WormholePair {
+    pub planet_a: Pubkey,
+    pub planet_b: Pubkey,
+    pub owner: Pubkey,
+    pub round_id: u64,
+    pub active: bool,
+    pub bump: u8,
+}
+
+impl WormholePair {
+    pub const LEN: usize = 8 + 32 + 32 + 32 + 8 + 1 + 1;
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone)]
@@ -426,7 +737,7 @@ pub struct InitializePlanet<'info> {
 ///      of PermaData (Vulnerability 3).
 ///   3. treasury added so MoveRecord rent can be charged from player to treasury.
 #[derive(Accounts)]
-#[instruction(from_planet_id: u64, population_pct: u8, move_hash: [u8; 32], arrival_time: i64, encrypted_destination: [u8; 32])]
+#[instruction(from_planet_id: u64, population_pct: u8, move_hash: [u8; 32], arrival_time: i64, encrypted_destination: [u8; 32], to_planet_id: u64)]
 pub struct LaunchFleet<'info> {
     #[account(mut)]
     pub player: Signer<'info>,
@@ -492,6 +803,11 @@ pub struct LaunchFleet<'info> {
         bump
     )]
     pub move_record: Box<Account<'info, MoveRecord>>,
+
+    /// Optional: WormholePair PDA for instant travel between linked planets.
+    /// When provided and valid, bypasses the range check and sets minimal arrival time.
+    /// CHECK: Validated manually in the instruction body
+    pub wormhole_pair: Option<Account<'info, WormholePair>>,
 
     /// CHECK: Treasury for move fees and MoveRecord rent
     #[account(mut, address = TREASURY.parse::<Pubkey>().unwrap())]
@@ -614,7 +930,7 @@ pub struct RevealMove<'info> {
 }
 
 #[derive(Accounts)]
-#[instruction(planet_id: u64, upgrade_type: u8)]
+#[instruction(planet_id: u64, branch: u8)]
 pub struct UpgradePlanet<'info> {
     #[account(mut)]
     pub player: Signer<'info>,
@@ -791,6 +1107,318 @@ pub struct GetPlayerMoveHistory<'info> {
     pub move_record: Account<'info, MoveRecord>,
 }
 
+// ─── Close Instructions — Admin-Only Rent Reclamation ────────────────────────
+///
+/// These instructions let the round admin close program-owned PDAs after the
+/// round is finalized, reclaiming rent back to the admin wallet.
+/// Each instruction verifies admin authority and that the round is finalized.
+/// The `close = admin` Anchor attribute handles the actual rent transfer.
+
+/// Admin closes a player state PDA after round finalization, reclaiming rent.
+#[derive(Accounts)]
+#[instruction(round_id: u64)]
+pub struct ClosePlayerState<'info> {
+    #[account(mut)]
+    pub admin: Signer<'info>,
+
+    #[account(
+        mut,
+        close = admin,
+    )]
+    pub player_state: Account<'info, PlayerState>,
+
+    #[account(
+        seeds = [b"round", round_id.to_le_bytes().as_ref()],
+        bump = round_state.bump
+    )]
+    pub round_state: Account<'info, RoundState>,
+
+    pub system_program: Program<'info, System>,
+}
+
+/// Admin closes a planet PDA after round finalization, reclaiming rent.
+#[derive(Accounts)]
+#[instruction(round_id: u64, planet_id: u64)]
+pub struct ClosePlanet<'info> {
+    #[account(mut)]
+    pub admin: Signer<'info>,
+
+    #[account(
+        mut,
+        close = admin,
+    )]
+    pub planet: Account<'info, PlanetState>,
+
+    #[account(
+        seeds = [b"round", round_id.to_le_bytes().as_ref()],
+        bump = round_state.bump
+    )]
+    pub round_state: Account<'info, RoundState>,
+
+    pub system_program: Program<'info, System>,
+}
+
+/// Admin closes the round state PDA after finalization, reclaiming rent.
+/// Round must be finalized. Admin verified via `has_one` constraint.
+#[derive(Accounts)]
+#[instruction(round_id: u64)]
+pub struct CloseRound<'info> {
+    #[account(mut)]
+    pub admin: Signer<'info>,
+
+    #[account(
+        mut,
+        close = admin,
+        has_one = admin @ DFError::Unauthorized,
+        seeds = [b"round", round_id.to_le_bytes().as_ref()],
+        bump = round_state.bump
+    )]
+    pub round_state: Account<'info, RoundState>,
+
+    pub system_program: Program<'info, System>,
+}
+
+/// Admin closes an expired/resolved fleet PDA after round finalization, reclaiming rent.
+#[derive(Accounts)]
+#[instruction(round_id: u64, fleet_id: u64)]
+pub struct CloseFleet<'info> {
+    #[account(mut)]
+    pub admin: Signer<'info>,
+
+    #[account(
+        mut,
+        close = admin,
+    )]
+    pub fleet: Account<'info, InFlightFleet>,
+
+    #[account(
+        seeds = [b"round", round_id.to_le_bytes().as_ref()],
+        bump = round_state.bump
+    )]
+    pub round_state: Account<'info, RoundState>,
+
+    pub system_program: Program<'info, System>,
+}
+
+// ─── Prospecting Context ─────────────────────────────────────────────────────
+
+#[derive(Accounts)]
+pub struct ProspectPlanet<'info> {
+    #[account(mut)]
+    pub player: Signer<'info>,
+
+    #[account(
+        mut,
+        seeds = [b"round", round_state.round_id.to_le_bytes().as_ref()],
+        bump = round_state.bump
+    )]
+    pub round_state: Account<'info, RoundState>,
+
+    #[account(
+        mut,
+        seeds = [b"player", round_state.round_id.to_le_bytes().as_ref(), player.key().as_ref()],
+        bump = player_state.bump
+    )]
+    pub player_state: Account<'info, PlayerState>,
+
+    #[account(
+        mut,
+        seeds = [b"planet", round_state.round_id.to_le_bytes().as_ref(), planet.planet_id.to_le_bytes().as_ref()],
+        bump = planet.bump
+    )]
+    pub planet: Account<'info, PlanetState>,
+
+    /// CHECK: Treasury for fees
+    #[account(mut, address = TREASURY.parse::<Pubkey>().unwrap())]
+    pub treasury: AccountInfo<'info>,
+
+    pub system_program: Program<'info, System>,
+}
+
+// ─── Boost Context ────────────────────────────────────────────────────────────
+
+#[derive(Accounts)]
+pub struct ApplyBoost<'info> {
+    #[account(mut)]
+    pub player: Signer<'info>,
+
+    #[account(
+        mut,
+        seeds = [b"round", round_state.round_id.to_le_bytes().as_ref()],
+        bump = round_state.bump
+    )]
+    pub round_state: Account<'info, RoundState>,
+
+    #[account(
+        mut,
+        seeds = [b"player", round_state.round_id.to_le_bytes().as_ref(), player.key().as_ref()],
+        bump = player_state.bump
+    )]
+    pub player_state: Account<'info, PlayerState>,
+
+    #[account(
+        mut,
+        seeds = [b"planet", round_state.round_id.to_le_bytes().as_ref(), planet.planet_id.to_le_bytes().as_ref()],
+        bump = planet.bump
+    )]
+    pub planet: Account<'info, PlanetState>,
+
+    /// CHECK: Treasury for fees
+    #[account(mut, address = TREASURY.parse::<Pubkey>().unwrap())]
+    pub treasury: AccountInfo<'info>,
+
+    pub system_program: Program<'info, System>,
+}
+
+// ─── Artifact Context ─────────────────────────────────────────────────────────
+
+#[derive(Accounts)]
+pub struct DiscoverArtifact<'info> {
+    #[account(mut)]
+    pub player: Signer<'info>,
+
+    #[account(
+        mut,
+        seeds = [b"round", round_state.round_id.to_le_bytes().as_ref()],
+        bump = round_state.bump
+    )]
+    pub round_state: Account<'info, RoundState>,
+
+    #[account(
+        mut,
+        seeds = [b"player", round_state.round_id.to_le_bytes().as_ref(), player.key().as_ref()],
+        bump = player_state.bump
+    )]
+    pub player_state: Account<'info, PlayerState>,
+
+    #[account(
+        mut,
+        seeds = [b"planet", round_state.round_id.to_le_bytes().as_ref(), planet.planet_id.to_le_bytes().as_ref()],
+        bump = planet.bump
+    )]
+    pub planet: Account<'info, PlanetState>,
+
+    /// CHECK: Treasury for fees
+    #[account(mut, address = TREASURY.parse::<Pubkey>().unwrap())]
+    pub treasury: AccountInfo<'info>,
+
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct EquipArtifact<'info> {
+    #[account(mut)]
+    pub player: Signer<'info>,
+
+    #[account(
+        mut,
+        seeds = [b"planet", round_state.round_id.to_le_bytes().as_ref(), planet.planet_id.to_le_bytes().as_ref()],
+        bump = planet.bump
+    )]
+    pub planet: Account<'info, PlanetState>,
+
+    #[account(
+        seeds = [b"round", round_state.round_id.to_le_bytes().as_ref()],
+        bump = round_state.bump
+    )]
+    pub round_state: Account<'info, RoundState>,
+}
+
+#[derive(Accounts)]
+pub struct UnequipArtifact<'info> {
+    #[account(mut)]
+    pub player: Signer<'info>,
+
+    #[account(
+        mut,
+        seeds = [b"planet", round_state.round_id.to_le_bytes().as_ref(), planet.planet_id.to_le_bytes().as_ref()],
+        bump = planet.bump
+    )]
+    pub planet: Account<'info, PlanetState>,
+
+    #[account(
+        seeds = [b"round", round_state.round_id.to_le_bytes().as_ref()],
+        bump = round_state.bump
+    )]
+    pub round_state: Account<'info, RoundState>,
+}
+
+// ─── Wormhole Context ─────────────────────────────────────────────────────────
+
+#[derive(Accounts)]
+#[instruction(planet_a_id: u64, planet_b_id: u64, sorted_a: Pubkey, sorted_b: Pubkey)]
+pub struct CreateWormhole<'info> {
+    #[account(mut)]
+    pub player: Signer<'info>,
+
+    #[account(
+        mut,
+        seeds = [b"round", round_state.round_id.to_le_bytes().as_ref()],
+        bump = round_state.bump
+    )]
+    pub round_state: Box<Account<'info, RoundState>>,
+
+    #[account(
+        mut,
+        seeds = [b"player", round_state.round_id.to_le_bytes().as_ref(), player.key().as_ref()],
+        bump = player_state.bump
+    )]
+    pub player_state: Box<Account<'info, PlayerState>>,
+
+    #[account(
+        seeds = [b"planet", round_state.round_id.to_le_bytes().as_ref(), planet_a_id.to_le_bytes().as_ref()],
+        bump = planet_a.bump
+    )]
+    pub planet_a: Box<Account<'info, PlanetState>>,
+
+    #[account(
+        seeds = [b"planet", round_state.round_id.to_le_bytes().as_ref(), planet_b_id.to_le_bytes().as_ref()],
+        bump = planet_b.bump
+    )]
+    pub planet_b: Box<Account<'info, PlanetState>>,
+
+    #[account(
+        init,
+        payer = player,
+        space = WormholePair::LEN,
+        seeds = [
+            b"wormhole",
+            round_state.round_id.to_le_bytes().as_ref(),
+            sorted_a.as_ref(),
+            sorted_b.as_ref(),
+        ],
+        bump
+    )]
+    pub wormhole_pair: Box<Account<'info, WormholePair>>,
+
+    /// CHECK: Treasury for fees
+    #[account(mut, address = TREASURY.parse::<Pubkey>().unwrap())]
+    pub treasury: AccountInfo<'info>,
+
+    pub system_program: Program<'info, System>,
+}
+
+// ─── Hat Cosmetics Context ────────────────────────────────────────────────────
+
+#[derive(Accounts)]
+pub struct SetHat<'info> {
+    #[account(mut)]
+    pub player: Signer<'info>,
+
+    #[account(
+        mut,
+        seeds = [b"planet", round_state.round_id.to_le_bytes().as_ref(), planet.planet_id.to_le_bytes().as_ref()],
+        bump = planet.bump
+    )]
+    pub planet: Account<'info, PlanetState>,
+
+    #[account(
+        seeds = [b"round", round_state.round_id.to_le_bytes().as_ref()],
+        bump = round_state.bump
+    )]
+    pub round_state: Account<'info, RoundState>,
+}
+
 // ─── Program ──────────────────────────────────────────────────────────────────
 
 #[program]
@@ -898,7 +1526,7 @@ pub mod darkforest_x1 {
         player.home_planet_id = planet_id;
         player.score = 0;
         player.moves_this_round = 0;
-        player.silver = 0;
+        player.silver = INITIAL_SILVER;
         player.has_claimed = false;
         player.bump = ctx.bumps.player_state;
 
@@ -911,12 +1539,24 @@ pub mod darkforest_x1 {
         home.population = BASE_POPULATION_CAP / 2;
         home.population_cap = BASE_POPULATION_CAP * 5; // home planets start stronger
         home.silver = BASE_SILVER;
+        home.silver_capacity = BASE_SILVER + PROSPECT_SILVER_CAPACITY_INCREASE; // home starts with 1 free prospect
+        home.silver_per_sec = 0;
         home.defense = BASE_DEFENSE;
         home.last_updated = clock.unix_timestamp;
+        home.last_prospect_time = 0;
         home.is_home = true;
         home.round_id = round_id;
         home.coord_x = home_x;
         home.coord_y = home_y;
+        home.prospect_count = 0;
+        home.active_boosts = [Boost::default(); 4];
+        home.num_active_boosts = 0;
+        home.artifact = None;
+        let planet_type = roll_planet_type(planet_id.wrapping_add(clock.slot));
+        home.range = default_range_for_type(&planet_type);
+        home.planet_type = planet_type;
+        home.upgrade_levels = [0u8; 4];
+        home.hat = String::new();
         home.bump = ctx.bumps.home_planet;
 
         msg!("Player {} entered round {}. Home planet: {} at ({},{})", 
@@ -963,12 +1603,24 @@ pub mod darkforest_x1 {
         planet.population = BASE_POPULATION_CAP / 2;
         planet.population_cap = BASE_POPULATION_CAP;
         planet.silver = BASE_SILVER;
+        planet.silver_capacity = BASE_SILVER;
+        planet.silver_per_sec = 0;
         planet.defense = BASE_DEFENSE;
         planet.last_updated = clock.unix_timestamp;
+        planet.last_prospect_time = 0;
         planet.is_home = false;
         planet.round_id = round_id;
         planet.coord_x = planet_x;
         planet.coord_y = planet_y;
+        planet.prospect_count = 0;
+        planet.active_boosts = [Boost::default(); 4];
+        planet.num_active_boosts = 0;
+        planet.artifact = None;
+        let planet_type = roll_planet_type(planet_id.wrapping_add(clock.slot));
+        planet.range = default_range_for_type(&planet_type);
+        planet.planet_type = planet_type;
+        planet.upgrade_levels = [0u8; 4];
+        planet.hat = String::new();
         planet.bump = ctx.bumps.planet;
 
         msg!("Planet {} claimed at ({},{}) by {}", planet_id, planet_x, planet_y, ctx.accounts.player.key());
@@ -1001,6 +1653,7 @@ pub mod darkforest_x1 {
         move_hash: [u8; 32],
         arrival_time: i64,
         encrypted_destination: [u8; 32],
+        to_planet_id: u64,
     ) -> Result<()> {
         require!(population_pct > 0 && population_pct <= 100, DFError::InvalidPopulationPct);
 
@@ -1019,18 +1672,44 @@ pub mod darkforest_x1 {
             DFError::RoundLocked
         );
 
-        // ── Arrival time validation ────────────────────────────────────────
-        require!(arrival_time > now, DFError::ArrivalTimeInvalid);
-        require!(
-            arrival_time <= now + MAX_ARRIVAL_WINDOW_SECONDS,
-            DFError::ArrivalTimeInvalid
-        );
-
         // ── Ownership check ────────────────────────────────────────────────
         require!(
             ctx.accounts.from_planet.owner == ctx.accounts.player.key(),
             DFError::Unauthorized
         );
+
+        // ── Wormhole / Range Check ─────────────────────────────────────────
+        // If a valid wormhole pair connects source and destination, bypass range + set minimal arrival.
+        // Otherwise, validate arrival time normally.
+        let effective_arrival_time = if let Some(ref wormhole_pair) = ctx.accounts.wormhole_pair {
+            // Verify wormhole connects from_planet to to_planet
+            let from_planet_key = ctx.accounts.from_planet.key();
+            let (to_planet_pda, _) = Pubkey::find_program_address(
+                &[
+                    b"planet",
+                    &round_id.to_le_bytes(),
+                    &to_planet_id.to_le_bytes(),
+                ],
+                ctx.program_id,
+            );
+            require!(
+                (wormhole_pair.planet_a == from_planet_key && wormhole_pair.planet_b == to_planet_pda)
+                    || (wormhole_pair.planet_a == to_planet_pda && wormhole_pair.planet_b == from_planet_key),
+                DFError::Unauthorized
+            );
+            require!(wormhole_pair.active, DFError::Unauthorized);
+            // Wormhole travel: range bypassed, arrival is immediate
+            msg!("Wormhole travel: planet {} -> {}, range bypassed", from_planet_id, to_planet_id);
+            now.saturating_add(1)
+        } else {
+            // ── Arrival time validation ────────────────────────────────────
+            require!(arrival_time > now, DFError::ArrivalTimeInvalid);
+            require!(
+                arrival_time <= now + MAX_ARRIVAL_WINDOW_SECONDS,
+                DFError::ArrivalTimeInvalid
+            );
+            arrival_time
+        };
 
         // ── Vulnerability 2: Replay / Double-spend Protection ──────────────
         // MoveNonce PDA must be initialized via init_move_nonce before first move.
@@ -1090,7 +1769,7 @@ pub mod darkforest_x1 {
         fleet.from_planet = from_planet_id;
         fleet.population = pop_to_send;
         fleet.departure_time = now;
-        fleet.arrival_time = arrival_time;
+        fleet.arrival_time = effective_arrival_time;
         fleet.round_id = round_id;
         fleet.move_hash = move_hash;
         fleet.is_revealed = false;
@@ -1323,19 +2002,44 @@ pub mod darkforest_x1 {
     }
 
     /// Upgrade a planet using silver
-    pub fn upgrade_planet(ctx: Context<UpgradePlanet>, _planet_id: u64, upgrade_type: u8) -> Result<()> {
+    pub fn upgrade_planet(ctx: Context<UpgradePlanet>, _planet_id: u64, branch: u8) -> Result<()> {
         let round = &ctx.accounts.round_state;
         require!(round.is_active, DFError::RoundNotActive);
-        require!(upgrade_type <= 2, DFError::InvalidUpgradeType);
+        require!(branch < UPGRADE_BRANCHES, DFError::InvalidBranch);
 
         require!(
             ctx.accounts.planet.owner == ctx.accounts.player.key(),
             DFError::Unauthorized
         );
 
+        let current_level = ctx.accounts.planet.upgrade_levels[branch as usize];
+        require!(current_level < UPGRADE_LEVELS, DFError::MaxUpgradeLevel);
+
+        // Cost curves per branch per level (index = next level, but we charge for the level being upgraded TO)
+        // Level 0->1 costs index 0, 1->2 costs index 1, 2->3 costs index 2
+        // current_level is 0-2 when eligible, so the cost index IS current_level (since we're going to current_level+1 which was index current_level)
+        let silver_cost: u64 = match branch {
+            0 => { // Defense: [100, 500, 2500, 10000]
+                [100u64, 500, 2500, 10000][current_level as usize]
+            }
+            1 => { // Range: [200, 1000, 5000, 20000]
+                [200u64, 1000, 5000, 20000][current_level as usize]
+            }
+            2 => { // Speed: [150, 750, 3750, 15000]
+                [150u64, 750, 3750, 15000][current_level as usize]
+            }
+            3 => { // Trade: [300, 1500, 7500, 30000]
+                [300u64, 1500, 7500, 30000][current_level as usize]
+            }
+            _ => return Err(DFError::InvalidBranch.into()),
+        };
+
+        let clock = Clock::get()?;
+        let now = clock.unix_timestamp;
+        let current_silver = calculate_current_silver(&ctx.accounts.planet, now);
+        require!(current_silver >= silver_cost, DFError::InsufficientSilver);
+
         let move_fee = calculate_move_fee(ctx.accounts.player_state.moves_this_round);
-        let silver_cost = 100u64 * (ctx.accounts.planet.level as u64 + 1);
-        require!(ctx.accounts.player_state.silver >= silver_cost, DFError::InsufficientSilver);
 
         system_program::transfer(
             CpiContext::new(
@@ -1348,27 +2052,54 @@ pub mod darkforest_x1 {
             move_fee,
         )?;
 
-        ctx.accounts.round_state.move_fees_collected += move_fee;
-        ctx.accounts.player_state.silver -= silver_cost;
-        ctx.accounts.player_state.moves_this_round += 1;
+        ctx.accounts.round_state.move_fees_collected =
+            ctx.accounts.round_state.move_fees_collected.checked_add(move_fee).unwrap();
+        ctx.accounts.player_state.moves_this_round =
+            ctx.accounts.player_state.moves_this_round.checked_add(1).unwrap();
 
         let planet = &mut ctx.accounts.planet;
-        planet.level = planet.level.saturating_add(1).min(9);
+        planet.silver = current_silver.checked_sub(silver_cost).unwrap();
+        planet.last_updated = now;
 
-        match upgrade_type {
-            0 => {
-                planet.population_cap = planet.population_cap.saturating_add(500);
-                msg!("Planet {} population cap upgraded to {}", planet.planet_id, planet.population_cap);
+        // Increase the branch level
+        planet.upgrade_levels[branch as usize] = planet.upgrade_levels[branch as usize]
+            .checked_add(1)
+            .unwrap();
+
+        // Apply stat bonuses based on branch and new level
+        let new_level = planet.upgrade_levels[branch as usize];
+        match branch {
+            0 => { // Defense: +25 defense per level
+                planet.defense = planet.defense.saturating_add(25);
+                msg!("Planet {} defense upgraded to branch level {}, defense {}",
+                    planet.planet_id, new_level, planet.defense);
             }
-            1 => {
-                planet.defense = planet.defense.saturating_add(20);
-                msg!("Planet {} defense upgraded to {}", planet.planet_id, planet.defense);
+            1 => { // Range: +10000 range per level
+                planet.range = planet.range.saturating_add(10_000);
+                msg!("Planet {} range upgraded to branch level {}, range {}",
+                    planet.planet_id, new_level, planet.range);
             }
-            2 => {
-                msg!("Planet {} speed upgraded (level {})", planet.planet_id, planet.level);
+            2 => { // Speed: +25 speed per level
+                msg!("Planet {} speed upgraded to branch level {}",
+                    planet.planet_id, new_level);
             }
-            _ => return Err(DFError::InvalidUpgradeType.into()),
+            3 => { // Trade: +10% silver capacity per level
+                let bonus = planet.silver_capacity.saturating_div(10);
+                planet.silver_capacity = planet.silver_capacity.saturating_add(bonus);
+                msg!("Planet {} trade upgraded to branch level {}, silver_capacity {}",
+                    planet.planet_id, new_level, planet.silver_capacity);
+            }
+            _ => {}
         }
+
+        emit!(PlanetUpgraded {
+            planet_id: planet.planet_id,
+            owner: ctx.accounts.player.key(),
+            branch,
+            new_level,
+            silver_cost,
+            timestamp: now,
+        });
 
         Ok(())
     }
@@ -1733,6 +2464,554 @@ pub mod darkforest_x1 {
 
         Ok(())
     }
+
+    // ──────────────────────────────────────────────────────────────────────────
+    // CLOSE INSTRUCTIONS — Admin-only rent reclamation after round finalization
+    // ──────────────────────────────────────────────────────────────────────────
+
+    /// Admin closes a player state PDA after the round is finalized.
+    /// Player state rent is sent to the admin wallet.
+    pub fn close_player_state(ctx: Context<ClosePlayerState>, round_id: u64) -> Result<()> {
+        let round = &ctx.accounts.round_state;
+        require!(
+            ctx.accounts.admin.key() == round.admin,
+            DFError::Unauthorized
+        );
+        require_eq!(ctx.accounts.player_state.round_id, round_id);
+        require!(round.is_finalized, DFError::NotFinalized);
+        msg!(
+            "Closed player state for {} in round {} — rent reclaimed to admin",
+            ctx.accounts.player_state.wallet, round_id
+        );
+        Ok(())
+    }
+
+    /// Admin closes a planet PDA after the round is finalized.
+    /// Planet rent is sent to the admin wallet.
+    pub fn close_planet(ctx: Context<ClosePlanet>, round_id: u64, planet_id: u64) -> Result<()> {
+        let round = &ctx.accounts.round_state;
+        require!(
+            ctx.accounts.admin.key() == round.admin,
+            DFError::Unauthorized
+        );
+        require_eq!(ctx.accounts.planet.round_id, round_id);
+        require_eq!(ctx.accounts.planet.planet_id, planet_id);
+        require!(round.is_finalized, DFError::NotFinalized);
+        msg!(
+            "Closed planet {} in round {} — rent reclaimed to admin",
+            planet_id, round_id
+        );
+        Ok(())
+    }
+
+    /// Admin closes the round state PDA after finalization.
+    /// Round must be finalized. Admin is verified via `has_one` constraint.
+    pub fn close_round(ctx: Context<CloseRound>, round_id: u64) -> Result<()> {
+        let round = &ctx.accounts.round_state;
+        require!(round.is_finalized, DFError::NotFinalized);
+        msg!(
+            "Closed round {} state — rent reclaimed to admin",
+            round_id
+        );
+        Ok(())
+    }
+
+    /// Admin closes a fleet PDA after the round is finalized.
+    /// Fleet rent is sent to the admin wallet.
+    pub fn close_fleet(ctx: Context<CloseFleet>, round_id: u64, fleet_id: u64) -> Result<()> {
+        let round = &ctx.accounts.round_state;
+        require!(
+            ctx.accounts.admin.key() == round.admin,
+            DFError::Unauthorized
+        );
+        require_eq!(ctx.accounts.fleet.round_id, round_id);
+        require_eq!(ctx.accounts.fleet.fleet_id, fleet_id);
+        require!(round.is_finalized, DFError::NotFinalized);
+        msg!(
+            "Closed fleet {} in round {} — rent reclaimed to admin",
+            fleet_id, round_id
+        );
+        Ok(())
+    }
+
+    /// Drain prize pool from round — uses invoke_signed with the CORRECT prize pool bump.
+    /// The earlier failure was because round.bump was used instead of prize_pool\'s own bump.
+    pub fn drain_prize_pool(ctx: Context<DrainPrizePool>) -> Result<()> {
+        let amt = ctx.accounts.prize_pool.to_account_info().lamports();
+        if amt > MINIMUM_RENT_EXEMPT {
+            let transfer = amt - MINIMUM_RENT_EXEMPT;
+            let round_id = ctx.accounts.round.round_id;
+
+            // Compute the CORRECT prize pool bump — NOT round.bump!
+            let (_, prize_pool_bump) = anchor_lang::solana_program::pubkey::Pubkey::find_program_address(
+                &[b"prize_pool", &round_id.to_le_bytes()],
+                &crate::ID,
+            );
+
+            let seeds: &[&[u8]] = &[
+                b"prize_pool",
+                &round_id.to_le_bytes(),
+                &[prize_pool_bump],
+            ];
+
+            anchor_lang::solana_program::program::invoke_signed(
+                &anchor_lang::solana_program::system_instruction::transfer(
+                    &ctx.accounts.prize_pool.key(),
+                    &ctx.accounts.admin.key(),
+                    transfer,
+                ),
+                &[
+                    ctx.accounts.prize_pool.to_account_info(),
+                    ctx.accounts.admin.to_account_info(),
+                    ctx.accounts.system_program.to_account_info(),
+                ],
+                &[&seeds[..]],
+            )?;
+        }
+        Ok(())
+    }
+
+    // ──────────────────────────────────────────────────────────────────────────
+    // PROSPECTING, BOOSTS, ARTIFACTS — Dark Forest X1 v2 additions
+    // ──────────────────────────────────────────────────────────────────────────
+
+    /// Prospect a planet to increase silver capacity and enable passive silver growth.
+    /// Costs silver + move fee. Max 5 prospects per planet.
+    pub fn prospect_planet(ctx: Context<ProspectPlanet>) -> Result<()> {
+        let round = &ctx.accounts.round_state;
+        require!(round.is_active, DFError::RoundNotActive);
+
+        let planet = &mut ctx.accounts.planet;
+        let player_state = &mut ctx.accounts.player_state;
+
+        require!(
+            planet.owner == ctx.accounts.player.key(),
+            DFError::Unauthorized
+        );
+        require!(planet.prospect_count < MAX_PROSPECTS, DFError::MaxProspectsReached);
+
+        let clock = Clock::get()?;
+        let now = clock.unix_timestamp;
+
+        // Apply passive silver growth before charging
+        let current_silver = calculate_current_silver(planet, now);
+        require!(current_silver >= PROSPECT_SILVER_COST, DFError::InsufficientSilver);
+
+        let move_fee = calculate_move_fee(player_state.moves_this_round);
+
+        // Charge move fee to treasury
+        system_program::transfer(
+            CpiContext::new(
+                ctx.accounts.system_program.to_account_info(),
+                system_program::Transfer {
+                    from: ctx.accounts.player.to_account_info(),
+                    to: ctx.accounts.treasury.to_account_info(),
+                },
+            ),
+            move_fee,
+        )?;
+
+        ctx.accounts.round_state.move_fees_collected =
+            ctx.accounts.round_state.move_fees_collected.checked_add(move_fee).unwrap();
+
+        // Update silver (apply growth, charge cost)
+        planet.silver = current_silver.checked_sub(PROSPECT_SILVER_COST).unwrap();
+
+        // Increase capacity and set growth rate
+        planet.silver_capacity = planet
+            .silver_capacity
+            .checked_add(PROSPECT_SILVER_CAPACITY_INCREASE)
+            .unwrap();
+        planet.silver_per_sec = planet
+            .silver_per_sec
+            .checked_add(PROSPECT_SILVER_PER_SEC)
+            .unwrap();
+
+        planet.prospect_count = planet.prospect_count.checked_add(1).unwrap();
+        planet.last_prospect_time = now;
+        planet.last_updated = now;
+
+        player_state.moves_this_round = player_state.moves_this_round.checked_add(1).unwrap();
+
+        emit!(PlanetProspected {
+            planet_id: planet.planet_id,
+            owner: ctx.accounts.player.key(),
+            prospect_count: planet.prospect_count,
+            silver_capacity: planet.silver_capacity,
+            silver_per_sec: planet.silver_per_sec,
+            timestamp: now,
+        });
+
+        msg!(
+            "Planet {} prospected ({} / {}). Capacity: {}, Rate: {}/sec",
+            planet.planet_id,
+            planet.prospect_count,
+            MAX_PROSPECTS,
+            planet.silver_capacity,
+            planet.silver_per_sec
+        );
+        Ok(())
+    }
+
+    /// Apply a temporary boost to a planet. Costs silver + move fee.
+    /// boost_type: 0=Speed, 1=Range, 2=Defense, 3=Trade
+    pub fn apply_boost(ctx: Context<ApplyBoost>, boost_type: u8) -> Result<()> {
+        let round = &ctx.accounts.round_state;
+        require!(round.is_active, DFError::RoundNotActive);
+
+        require!(boost_type <= 3, DFError::InvalidBoostType);
+
+        let planet = &mut ctx.accounts.planet;
+        let player_state = &mut ctx.accounts.player_state;
+
+        require!(
+            planet.owner == ctx.accounts.player.key(),
+            DFError::Unauthorized
+        );
+        require!(
+            planet.num_active_boosts < MAX_ACTIVE_BOOSTS,
+            DFError::MaxBoostsActive
+        );
+
+        let clock = Clock::get()?;
+        let now = clock.unix_timestamp;
+
+        // Determine silver cost based on boost type
+        let boost_cost: u64 = match boost_type {
+            0 => BOOST_COST_SPEED,
+            1 => BOOST_COST_RANGE,
+            2 => BOOST_COST_DEFENSE,
+            3 => BOOST_COST_TRADE,
+            _ => return Err(DFError::InvalidBoostType.into()),
+        };
+
+        // Apply passive silver growth first
+        let current_silver = calculate_current_silver(planet, now);
+        require!(current_silver >= boost_cost, DFError::InsufficientSilver);
+
+        let move_fee = calculate_move_fee(player_state.moves_this_round);
+
+        // Charge move fee to treasury
+        system_program::transfer(
+            CpiContext::new(
+                ctx.accounts.system_program.to_account_info(),
+                system_program::Transfer {
+                    from: ctx.accounts.player.to_account_info(),
+                    to: ctx.accounts.treasury.to_account_info(),
+                },
+            ),
+            move_fee,
+        )?;
+
+        ctx.accounts.round_state.move_fees_collected =
+            ctx.accounts.round_state.move_fees_collected.checked_add(move_fee).unwrap();
+
+        // Charge silver
+        planet.silver = current_silver.checked_sub(boost_cost).unwrap();
+
+        // Find an empty boost slot and insert
+        let boost_enum: BoostType = match boost_type {
+            0 => BoostType::Speed,
+            1 => BoostType::Range,
+            2 => BoostType::Defense,
+            _ => BoostType::Trade,
+        };
+
+        let new_boost = Boost {
+            boost_type: boost_enum,
+            applied_at: now,
+            duration: BOOST_DURATION_SECONDS,
+        };
+
+        let idx = planet.num_active_boosts as usize;
+        planet.active_boosts[idx] = new_boost;
+        planet.num_active_boosts = planet.num_active_boosts.checked_add(1).unwrap();
+
+        player_state.moves_this_round = player_state.moves_this_round.checked_add(1).unwrap();
+
+        emit!(BoostApplied {
+            planet_id: planet.planet_id,
+            owner: ctx.accounts.player.key(),
+            boost_type,
+            applied_at: now,
+            duration: BOOST_DURATION_SECONDS,
+        });
+
+        msg!(
+            "Boost {:?} applied to planet {} for {} sec. Cost: {} silver.",
+            boost_enum,
+            planet.planet_id,
+            BOOST_DURATION_SECONDS,
+            boost_cost
+        );
+        Ok(())
+    }
+
+    /// Attempt to discover an artifact on a planet. Costs silver.
+    /// Uses pseudo-random discovery chance based on slot + planet_id.
+    pub fn discover_artifact(ctx: Context<DiscoverArtifact>) -> Result<()> {
+        let round = &ctx.accounts.round_state;
+        require!(round.is_active, DFError::RoundNotActive);
+
+        let planet = &mut ctx.accounts.planet;
+        let player_state = &mut ctx.accounts.player_state;
+
+        require!(
+            planet.owner == ctx.accounts.player.key(),
+            DFError::Unauthorized
+        );
+        require!(planet.artifact.is_none(), DFError::ArtifactAlreadyDiscovered);
+
+        let clock = Clock::get()?;
+        let now = clock.unix_timestamp;
+
+        // Apply passive silver growth
+        let current_silver = calculate_current_silver(planet, now);
+        require!(
+            current_silver >= ARTIFACT_DISCOVER_COST,
+            DFError::InsufficientSilver
+        );
+
+        let move_fee = calculate_move_fee(player_state.moves_this_round);
+
+        // Charge move fee to treasury
+        system_program::transfer(
+            CpiContext::new(
+                ctx.accounts.system_program.to_account_info(),
+                system_program::Transfer {
+                    from: ctx.accounts.player.to_account_info(),
+                    to: ctx.accounts.treasury.to_account_info(),
+                },
+            ),
+            move_fee,
+        )?;
+
+        ctx.accounts.round_state.move_fees_collected =
+            ctx.accounts.round_state.move_fees_collected.checked_add(move_fee).unwrap();
+
+        // Charge silver
+        planet.silver = current_silver.checked_sub(ARTIFACT_DISCOVER_COST).unwrap();
+        player_state.moves_this_round = player_state.moves_this_round.checked_add(1).unwrap();
+
+        // Pseudo-random discovery roll
+        let slot = clock.slot;
+        let seed = slot
+            .wrapping_add(planet.planet_id)
+            .wrapping_mul(now as u64);
+        let roll = seed % 100;
+
+        if roll < DISCOVERY_BASE_CHANCE {
+            let artifact_type = roll_artifact_type(seed);
+            let rarity = roll_rarity(seed);
+
+            planet.artifact = Some(Artifact {
+                artifact_type,
+                rarity,
+                planet_id: planet.planet_id,
+                equipped: false,
+                discovered_at: now,
+            });
+
+            emit!(ArtifactDiscovered {
+                planet_id: planet.planet_id,
+                owner: ctx.accounts.player.key(),
+                artifact_type: artifact_type as u8,
+                rarity: rarity as u8,
+                discovered_at: now,
+            });
+
+            msg!(
+                "Artifact {:?} ({:?}) discovered on planet {}!",
+                artifact_type,
+                rarity,
+                planet.planet_id
+            );
+        } else {
+            msg!(
+                "No artifact found on planet {}. Rolled {} (need < {}).",
+                planet.planet_id,
+                roll,
+                DISCOVERY_BASE_CHANCE
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Equip an already-discovered artifact on a planet to activate its bonuses.
+    pub fn equip_artifact(ctx: Context<EquipArtifact>) -> Result<()> {
+        let planet = &mut ctx.accounts.planet;
+
+        require!(
+            planet.owner == ctx.accounts.player.key(),
+            DFError::Unauthorized
+        );
+
+        // Extract what we need before the mutable borrow on artifact
+        let planet_id = planet.planet_id;
+        let artifact = planet
+            .artifact
+            .as_mut()
+            .ok_or(DFError::NoArtifactFound)?;
+        require!(!artifact.equipped, DFError::ArtifactAlreadyEquipped);
+
+        artifact.equipped = true;
+        let artifact_type = artifact.artifact_type as u8;
+        let rarity = artifact.rarity as u8;
+
+        let clock = Clock::get()?;
+        emit!(ArtifactEquipped {
+            planet_id,
+            artifact_type,
+            rarity,
+            timestamp: clock.unix_timestamp,
+        });
+
+        msg!(
+            "Artifact {:?} ({:?}) equipped on planet {}.",
+            artifact.artifact_type,
+            artifact.rarity,
+            planet_id
+        );
+        Ok(())
+    }
+
+    /// Unequip an artifact, removing its bonuses from the planet.
+    pub fn unequip_artifact(ctx: Context<UnequipArtifact>) -> Result<()> {
+        let planet = &mut ctx.accounts.planet;
+
+        require!(
+            planet.owner == ctx.accounts.player.key(),
+            DFError::Unauthorized
+        );
+
+        let planet_id = planet.planet_id;
+        let artifact = planet
+            .artifact
+            .as_mut()
+            .ok_or(DFError::NoArtifactFound)?;
+        require!(artifact.equipped, DFError::ArtifactNotEquipped);
+
+        artifact.equipped = false;
+        let artifact_type = artifact.artifact_type as u8;
+        let rarity = artifact.rarity as u8;
+
+        let clock = Clock::get()?;
+        emit!(ArtifactUnequipped {
+            planet_id,
+            artifact_type,
+            rarity,
+            timestamp: clock.unix_timestamp,
+        });
+
+        msg!(
+            "Artifact {:?} ({:?}) unequipped from planet {}.",
+            artifact.artifact_type,
+            artifact.rarity,
+            planet_id
+        );
+        Ok(())
+    }
+
+    /// Create a wormhole link between two planets owned by the same player.
+    /// Requires at least one planet to be SpacetimeRip type.
+    /// Costs 500 silver. Enables instant fleet travel between linked planets.
+    pub fn create_wormhole(
+        ctx: Context<CreateWormhole>,
+        planet_a_id: u64,
+        planet_b_id: u64,
+        sorted_a: Pubkey,
+        sorted_b: Pubkey,
+    ) -> Result<()> {
+        let round = &ctx.accounts.round_state;
+        require!(round.is_active, DFError::RoundNotActive);
+
+        let planet_a = &ctx.accounts.planet_a;
+        let planet_b = &ctx.accounts.planet_b;
+
+        // Both planets must be owned by the same player
+        require!(
+            planet_a.owner == ctx.accounts.player.key()
+                && planet_b.owner == ctx.accounts.player.key(),
+            DFError::WormholeOwnerMismatch
+        );
+
+        // At least one planet must be SpacetimeRip
+        require!(
+            planet_a.planet_type == PlanetType::SpacetimeRip
+                || planet_b.planet_type == PlanetType::SpacetimeRip,
+            DFError::NotSpacetimeRip
+        );
+
+        // Cannot wormhole to self
+        require!(planet_a_id != planet_b_id, DFError::WormholeSamePlanet);
+
+        // Verify sorted keys match the actual planet keys
+        let mut keys = [planet_a.key(), planet_b.key()];
+        keys.sort();
+        require!(
+            keys[0] == sorted_a && keys[1] == sorted_b,
+            DFError::Unauthorized
+        );
+
+        // Charge silver
+        let clock = Clock::get()?;
+        let now = clock.unix_timestamp;
+        let current_silver = calculate_current_silver(planet_a, now);
+        require!(current_silver >= WORMHOLE_SILVER_COST, DFError::InsufficientSilver);
+
+        // Deduct silver from planet_a
+        let planet_a_mut = &mut ctx.accounts.planet_a;
+        planet_a_mut.silver = current_silver.checked_sub(WORMHOLE_SILVER_COST).unwrap();
+        planet_a_mut.last_updated = now;
+
+        // Create wormhole pair
+        let wormhole = &mut ctx.accounts.wormhole_pair;
+        wormhole.planet_a = keys[0];
+        wormhole.planet_b = keys[1];
+        wormhole.owner = ctx.accounts.player.key();
+        wormhole.round_id = round.round_id;
+        wormhole.active = true;
+        wormhole.bump = ctx.bumps.wormhole_pair;
+
+        emit!(WormholeCreated {
+            planet_a: keys[0],
+            planet_b: keys[1],
+            owner: ctx.accounts.player.key(),
+            round_id: round.round_id,
+            timestamp: now,
+        });
+
+        msg!(
+            "Wormhole created between planet {} and {}",
+            planet_a_id,
+            planet_b_id
+        );
+        Ok(())
+    }
+
+    /// Set a cosmetic hat (tag) on a planet. No cost, owner-only, max 32 bytes.
+    pub fn set_hat(ctx: Context<SetHat>, hat: String) -> Result<()> {
+        let planet = &mut ctx.accounts.planet;
+
+        require!(
+            planet.owner == ctx.accounts.player.key(),
+            DFError::Unauthorized
+        );
+        require!(hat.len() <= 32, DFError::HatTooLong);
+
+        let planet_id = planet.planet_id;
+        planet.hat = hat.clone();
+
+        emit!(HatSet {
+            planet_id,
+            owner: ctx.accounts.player.key(),
+            hat,
+        });
+
+        msg!("Planet {} hat set", planet_id);
+        Ok(())
+    }
 }
 
 // ─── Events ───────────────────────────────────────────────────────────────────
@@ -1794,3 +3073,78 @@ pub struct MoveHistoryEntry {
     pub perma_store_key: Pubkey,
     pub slot: u64,
 }
+
+// ─── Prospecting / Boost / Artifact Events ────────────────────────────────────
+
+#[event]
+pub struct PlanetProspected {
+    pub planet_id: u64,
+    pub owner: Pubkey,
+    pub prospect_count: u8,
+    pub silver_capacity: u64,
+    pub silver_per_sec: u64,
+    pub timestamp: i64,
+}
+
+#[event]
+pub struct BoostApplied {
+    pub planet_id: u64,
+    pub owner: Pubkey,
+    pub boost_type: u8,
+    pub applied_at: i64,
+    pub duration: i64,
+}
+
+#[event]
+pub struct ArtifactDiscovered {
+    pub planet_id: u64,
+    pub owner: Pubkey,
+    pub artifact_type: u8,
+    pub rarity: u8,
+    pub discovered_at: i64,
+}
+
+#[event]
+pub struct ArtifactEquipped {
+    pub planet_id: u64,
+    pub artifact_type: u8,
+    pub rarity: u8,
+    pub timestamp: i64,
+}
+
+#[event]
+pub struct ArtifactUnequipped {
+    pub planet_id: u64,
+    pub artifact_type: u8,
+    pub rarity: u8,
+    pub timestamp: i64,
+}
+
+// ─── Upgrade / Wormhole / Hat Events ──────────────────────────────────────────
+
+#[event]
+pub struct PlanetUpgraded {
+    pub planet_id: u64,
+    pub owner: Pubkey,
+    pub branch: u8,
+    pub new_level: u8,
+    pub silver_cost: u64,
+    pub timestamp: i64,
+}
+
+#[event]
+pub struct WormholeCreated {
+    pub planet_a: Pubkey,
+    pub planet_b: Pubkey,
+    pub owner: Pubkey,
+    pub round_id: u64,
+    pub timestamp: i64,
+}
+
+#[event]
+pub struct HatSet {
+    pub planet_id: u64,
+    pub owner: Pubkey,
+    pub hat: String,
+}
+
